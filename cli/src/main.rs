@@ -7,11 +7,12 @@
 //!   sparkfan daemon [curve]         stock curve until the board creeps, then hold a floor
 //!        curve = "75:6000,80:9000,85:13500"  (default), auto below the first point,
 //!        temperature is EMA-smoothed (tau 20 s); up instantly on the smoothed value,
-//!        down only after 60 s below (threshold - 5 C); poll 5 s
+//!        down only after 60 s below (threshold - 5 C); poll 5 s;
+//!        a busy EC is retried on the next poll, a latched fault exits with status 2
 //!
 //! Build: rustc -O main.rs -o sparkfan   (std only). Needs root for set/auto/max/daemon.
 
-use std::{env, fs, path::PathBuf, process, thread, time::Duration};
+use std::{env, fs, io, path::PathBuf, process, thread, time::Duration};
 
 const FFA_BUS: &str = "/sys/bus/arm_ffa/devices";
 const THERMAL: &str = "/sys/class/thermal";
@@ -20,6 +21,8 @@ const HYST_C: f64 = 5.0;
 const POLL_S: u64 = 5;
 const HOLD_DOWN_S: u64 = 60; // a lower floor is only applied after the temperature stayed low this long
 const EMA_TAU_S: f64 = 20.0; // sensor smoothing time constant; bursty loads swing the raw reading 10+ C
+const EBUSY: i32 = 16; // the gate's "EC mailbox busy, request not taken": transient, never latched
+const EXIT_FAULT: i32 = 2; // latched gate fault; sparkfan.service does not restart on this status
 
 fn die(msg: &str) -> ! {
     eprintln!("sparkfan: {msg}");
@@ -42,9 +45,27 @@ fn read(p: &PathBuf, name: &str) -> String {
     fs::read_to_string(p.join(name)).map(|s| s.trim().to_string()).unwrap_or_else(|e| format!("error {e}"))
 }
 
+fn try_write_floor(p: &PathBuf, v: &str) -> io::Result<()> {
+    fs::write(p.join("floor"), v)
+}
+
 fn write_floor(p: &PathBuf, v: &str) {
-    if let Err(e) = fs::write(p.join("floor"), v) {
+    if let Err(e) = try_write_floor(p, v) {
         die(&format!("write floor={v}: {e} (root? fault latched? check `sparkfan status`)"));
+    }
+}
+
+/// The EC was busy and did not take the request; nothing changed, asking again is safe.
+fn is_busy(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(EBUSY)
+}
+
+/// A latched gate refuses everything until the module is reloaded, so retrying is pointless: stop.
+fn exit_if_latched(g: &PathBuf) {
+    let fault = read(g, "fault");
+    if fault != "0" {
+        eprintln!("sparkfan: gate fault {fault}; EC state unknown, the last acknowledged floor stays in force. Reload the module (ideally after a power cycle), then start the daemon again");
+        process::exit(EXIT_FAULT);
     }
 }
 
@@ -140,16 +161,21 @@ fn daemon(curve: Vec<(f64, u32)>) {
         }
         if want != current {
             let v = if want == 0 { "auto".to_string() } else { want.to_string() };
-            write_floor(&g, &v);
-            eprintln!("sparkfan: smoothed {t:.0} C (board {board:.0}, gpu {}) -> floor {v} (was {})", gpu.map(|g| format!("{g:.0}")).unwrap_or("n/a".into()), if current == u32::MAX { "unknown".into() } else { current.to_string() });
-            current = want;
-            low_since = None;
+            match try_write_floor(&g, &v) {
+                Ok(()) => {
+                    eprintln!("sparkfan: smoothed {t:.0} C (board {board:.0}, gpu {}) -> floor {v} (was {})", gpu.map(|g| format!("{g:.0}")).unwrap_or("n/a".into()), if current == u32::MAX { "unknown".into() } else { current.to_string() });
+                    current = want;
+                    low_since = None;
+                }
+                // `current` and `low_since` are left alone, so the same request goes out again on the next poll
+                Err(e) if is_busy(&e) => eprintln!("sparkfan: EC busy, floor {v} not applied; retrying in {POLL_S} s"),
+                Err(e) => {
+                    exit_if_latched(&g);
+                    die(&format!("write floor={v}: {e} (root? check `sparkfan status`)"));
+                }
+            }
         }
-        let fault = read(&g, "fault");
-        if fault != "0" {
-            eprintln!("sparkfan: gate fault {fault}; EC state unknown, reload module after a power cycle");
-            process::exit(2);
-        }
+        exit_if_latched(&g);
         thread::sleep(Duration::from_secs(POLL_S));
     }
 }
@@ -193,6 +219,14 @@ mod tests {
         assert_eq!(parse_rpm("011f00008c0ad20f0000"), Some((2700, 4050)));
         assert_eq!(parse_rpm("011f00002823ce220000"), Some((9000, 8910)));
         assert_eq!(parse_rpm("error 5"), None);
+    }
+
+    #[test]
+    fn only_ebusy_is_retried() {
+        assert!(is_busy(&io::Error::from_raw_os_error(16)));
+        assert!(!is_busy(&io::Error::from_raw_os_error(5))); // EIO: latched transport fault
+        assert!(!is_busy(&io::Error::from_raw_os_error(13))); // EACCES: not root
+        assert!(!is_busy(&io::Error::other("no errno")));
     }
 
     #[test]

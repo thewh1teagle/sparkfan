@@ -17,6 +17,8 @@
  * Safety gates: floor clamped to the EC-reported fan1 range, one request at a
  * time, shared mailbox must be idle, reply must echo the request, shared page
  * restored after every exchange, transport failure latches the device read-only.
+ * A busy EC mailbox is not a failure: the request was not taken, so it is
+ * retried briefly and then reported as EBUSY without latching.
  *
  * Protocol derived from 841973620/dgx-spark-fan-override (GPL-2.0).
  */
@@ -53,8 +55,12 @@ extern int pfn_is_map_memory(unsigned long pfn);
 #define SHM_SAVE		128U		/* bytes snapshotted/restored around a request */
 
 
+#define ESPI_STATUS_BUSY	10U		/* EC mailbox busy: request not taken */
+
 #define REPLY_TIMEOUT_MS	5000U
 #define REPLY_POLL_MS		10U
+#define BUSY_RETRIES		3U		/* extra attempts after EBUSY, inside one sysfs call */
+#define BUSY_RETRY_MS		100U
 
 struct sparkfan {
 	struct ffa_device *fdev;
@@ -69,9 +75,11 @@ struct sparkfan {
 /*
  * One EC thermal-mailbox exchange. req = inner frame [cmd, status=0, data...],
  * reply written to rsp (rsp_len bytes, starting at the outer byte).
- * Latches state->fault on transport/timeout faults only.
+ * Latches state->fault on transport/timeout faults only. -EBUSY (mailbox not
+ * idle, or the service reports the EC busy) never latches. Once the shared page
+ * has been written it is restored on every way out, faults included.
  */
-static int ec_exchange(struct sparkfan *s, const u8 *req, u8 req_len, u8 *rsp, u8 rsp_len)
+static int ec_exchange_once(struct sparkfan *s, const u8 *req, u8 req_len, u8 *rsp, u8 rsp_len)
 {
 	struct ffa_device *fdev = s->fdev;
 	struct ffa_send_direct_data2 msg = {};
@@ -114,9 +122,13 @@ static int ec_exchange(struct sparkfan *s, const u8 *req, u8 req_len, u8 *rsp, u
 		goto fault;
 	}
 	status = get_unaligned_le32((u8 *)msg.data);
+	if (status == ESPI_STATUS_BUSY) {
+		ret = -EBUSY;
+		goto restore;
+	}
 	if (status) {
 		dev_crit(&fdev->dev, "eSPI service status %u, latching\n", status);
-		ret = status == 10 ? -EBUSY : -EIO;
+		ret = -EIO;
 		goto fault;
 	}
 	for (waited = 0; waited < REPLY_TIMEOUT_MS; waited += REPLY_POLL_MS) {
@@ -135,19 +147,36 @@ static int ec_exchange(struct sparkfan *s, const u8 *req, u8 req_len, u8 *rsp, u
 		ret = -EPROTO;
 	else if (rsp[2] != 0)
 		ret = -EOPNOTSUPP;	/* status 0xff: unsupported inner command */
+	goto restore;
+fault:
+	s->fault = ret;
+restore:
 	memcpy(shm, snapshot, SHM_SAVE);
 	mb();
 	if (memcmp(shm, snapshot, SHM_SAVE)) {
 		dev_crit(&fdev->dev, "shared page restore failed, latching\n");
-		ret = -EUCLEAN;
-		goto fault;
+		if (!s->fault) {	/* keep the first cause if one is already latched */
+			ret = -EUCLEAN;
+			s->fault = ret;
+		}
 	}
-	goto unmap;
-fault:
-	s->fault = ret;
 unmap:
 	memunmap(shm);
 	return ret;
+}
+
+/* ec_exchange_once(), riding out a briefly busy mailbox. Caller holds s->lock. */
+static int ec_exchange(struct sparkfan *s, const u8 *req, u8 req_len, u8 *rsp, u8 rsp_len)
+{
+	unsigned int tries;
+	int ret;
+
+	for (tries = 0; ; tries++) {
+		ret = ec_exchange_once(s, req, req_len, rsp, rsp_len);
+		if (ret != -EBUSY || s->fault || tries >= BUSY_RETRIES)
+			return ret;
+		msleep(BUSY_RETRY_MS);
+	}
 }
 
 static int read_caps(struct sparkfan *s)

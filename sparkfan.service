@@ -5,5 +5,8 @@ After=multi-user.target
 ExecStartPre=/sbin/modprobe sparkfan
 ExecStart=/usr/local/bin/sparkfan daemon
 Restart=always
+RestartSec=5
+# 2 = latched gate fault: the module refuses every request until it is reloaded, so do not loop
+RestartPreventExitStatus=2
 [Install]
 WantedBy=multi-user.target
