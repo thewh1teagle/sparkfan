@@ -50,6 +50,8 @@ sudo modprobe sparkfan && sudo sparkfan set 9000
 sudo install -m 644 sparkfan.service /etc/systemd/system/ && sudo systemctl enable --now sparkfan
 ```
 
+The module is built for one kernel. After a kernel update, build and install it again.
+
 ## Safety
 
 Floor only. The module never writes the cap slot, so it cannot cool less than
@@ -61,6 +63,7 @@ Nothing is sent on load or unload. Details in [docs/safety.md](docs/safety.md).
 
 - [docs/protocol.md](docs/protocol.md): the EC mailbox, byte by byte
 - [docs/secure-boot.md](docs/secure-boot.md): sign the module, keep Secure Boot on
+- [docs/changelog.md](docs/changelog.md): what changed
 - [clockcap/](clockcap/README.md): optional clock cap for extra headroom (2400 MHz suggested)
 
 Protocol reverse engineering by [841973620](https://github.com/Z841973620/dgx-spark-fan-override)

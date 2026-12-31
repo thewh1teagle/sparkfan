@@ -7,7 +7,7 @@
  * FF-A eSPI service (OEM command 17 + ns_shm0 shared page). It never touches
  * the cap slot, so it can never restrict cooling below the stock curve.
  *
- * sysfs (on /sys/bus/arm_ffa/devices/arm-ffa-N/ where N binds the EC eSPI
+ * sysfs (on /sys/bus/arm_ffa/devices/arm-ffa-N/ where N is the EC eSPI
  * partition 884a63a0-3285-4120-83aa-eec008a0a546):
  *   floor      rw  "auto" | "max" | <rpm>   last acknowledged floor request
  *   caps       ro  "mode=<0|1> fan0=<min>-<max> fan1=<min>-<max>" (inner cmd 1)
@@ -19,6 +19,11 @@
  * restored after every exchange, transport failure latches the device read-only.
  * A busy EC mailbox is not a failure: the request was not taken, so it is
  * retried briefly and then reported as EBUSY without latching.
+ *
+ * The module does not bind to the FF-A device, it borrows it. Since
+ * linux-nvidia 7.0.0-1022 the built-in nvidia-ffa-ec driver owns this
+ * partition (to relay ACPI requests) and cannot be unbound. On older kernels
+ * nobody owns it; the same code works on both.
  *
  * Protocol derived from 841973620/dgx-spark-fan-override (GPL-2.0).
  */
@@ -116,6 +121,8 @@ static int ec_exchange_once(struct sparkfan *s, const u8 *req, u8 req_len, u8 *r
 
 	((u8 *)msg.data)[0] = OEM_GENERIC_EMI;
 	ret = fdev->ops->msg_ops->sync_send_receive2(fdev, &msg);
+	if (ret == -EBUSY)	/* partition is serving someone else (ACPI via nvidia-ffa-ec): not taken */
+		goto restore;
 	if (ret) {
 		dev_crit(&fdev->dev, "FF-A transport failure %d, latching\n", ret);
 		ret = ret > 0 ? -EIO : ret;
@@ -179,6 +186,8 @@ static int ec_exchange(struct sparkfan *s, const u8 *req, u8 req_len, u8 *rsp, u
 	}
 }
 
+static struct sparkfan gate = { .lock = __MUTEX_INITIALIZER(gate.lock) };
+
 static int read_caps(struct sparkfan *s)
 {
 	u8 req[3] = { EC_OUTER_THERMAL, EC_CMD_CAPS, 0 };
@@ -211,7 +220,7 @@ static int set_floor(struct sparkfan *s, u16 rpm)
 
 static ssize_t floor_show(struct device *dev, struct device_attribute *a, char *buf)
 {
-	struct sparkfan *s = dev_get_drvdata(dev);
+	struct sparkfan *s = &gate;	/* drvdata belongs to the driver bound to the device */
 	ssize_t n;
 
 	mutex_lock(&s->lock);
@@ -227,7 +236,7 @@ static ssize_t floor_show(struct device *dev, struct device_attribute *a, char *
 
 static ssize_t floor_store(struct device *dev, struct device_attribute *a, const char *buf, size_t count)
 {
-	struct sparkfan *s = dev_get_drvdata(dev);
+	struct sparkfan *s = &gate;	/* drvdata belongs to the driver bound to the device */
 	u16 target;
 	int ret;
 
@@ -263,7 +272,7 @@ static DEVICE_ATTR_RW(floor);
 
 static ssize_t caps_show(struct device *dev, struct device_attribute *a, char *buf)
 {
-	struct sparkfan *s = dev_get_drvdata(dev);
+	struct sparkfan *s = &gate;	/* drvdata belongs to the driver bound to the device */
 	int ret;
 	ssize_t n;
 
@@ -279,7 +288,7 @@ static DEVICE_ATTR_RO(caps);
 
 static ssize_t telemetry_show(struct device *dev, struct device_attribute *a, char *buf)
 {
-	struct sparkfan *s = dev_get_drvdata(dev);
+	struct sparkfan *s = &gate;	/* drvdata belongs to the driver bound to the device */
 	u8 req[3] = { EC_OUTER_THERMAL, EC_CMD_TELEMETRY, 0 };
 	u8 rsp[3 + 64];
 	int ret;
@@ -300,7 +309,7 @@ static DEVICE_ATTR_RO(telemetry);
 
 static ssize_t fault_show(struct device *dev, struct device_attribute *a, char *buf)
 {
-	struct sparkfan *s = dev_get_drvdata(dev);
+	struct sparkfan *s = &gate;	/* drvdata belongs to the driver bound to the device */
 	ssize_t n;
 
 	mutex_lock(&s->lock);
@@ -315,41 +324,63 @@ static struct attribute *sparkfan_attrs[] = {
 };
 static const struct attribute_group sparkfan_group = { .name = "sparkfan", .attrs = sparkfan_attrs };
 
-static int sparkfan_probe(struct ffa_device *fdev)
-{
-	struct sparkfan *s;
+static const uuid_t ec_espi_uuid =
+	UUID_INIT(0x884a63a0, 0x3285, 0x4120, 0x83, 0xaa, 0xee, 0xc0, 0x08, 0xa0, 0xa5, 0x46);
 
-	if (!fdev->ops || !fdev->ops->msg_ops || !fdev->ops->msg_ops->sync_send_receive2)
-		return -EOPNOTSUPP;
-	if (fdev->mode_32bit)
-		return -EOPNOTSUPP;
-	s = devm_kzalloc(&fdev->dev, sizeof(*s), GFP_KERNEL);
-	if (!s)
-		return -ENOMEM;
-	s->fdev = fdev;
-	mutex_init(&s->lock);
-	dev_set_drvdata(&fdev->dev, s);
-	dev_info(&fdev->dev, "sparkfan bound (partition %#x)\n", fdev->id);
-	return devm_device_add_group(&fdev->dev, &sparkfan_group);
+static int match_uuid(struct device *dev, const void *uuid)
+{
+	return uuid_equal(&to_ffa_dev(dev)->uuid, uuid);
 }
 
-static void sparkfan_remove(struct ffa_device *fdev)
+/* Another fan module on the same partition would mean two writers; the ACPI relay is fine. */
+static bool owner_ok(struct device *dev)
+{
+	bool ok;
+
+	device_lock(dev);
+	ok = !dev->driver || !strcmp(dev->driver->name, "nvidia-ffa-ec");
+	device_unlock(dev);
+	return ok;
+}
+
+static int __init sparkfan_init(void)
+{
+	struct device *dev = bus_find_device(&ffa_bus_type, NULL, &ec_espi_uuid, match_uuid);
+	struct ffa_device *fdev;
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	fdev = to_ffa_dev(dev);
+	if (!owner_ok(dev)) {
+		dev_err(dev, "sparkfan: partition is owned by another driver, refusing\n");
+		ret = -EBUSY;
+		goto put;
+	}
+	if (!fdev->ops || !fdev->ops->msg_ops || !fdev->ops->msg_ops->sync_send_receive2 || fdev->mode_32bit) {
+		ret = -EOPNOTSUPP;
+		goto put;
+	}
+	gate.fdev = fdev;
+	ret = sysfs_create_group(&dev->kobj, &sparkfan_group);
+	if (ret)
+		goto put;
+	dev_info(dev, "sparkfan ready (partition %#x)\n", fdev->id);
+	return 0;
+put:
+	put_device(dev);
+	return ret;
+}
+
+static void __exit sparkfan_exit(void)
 {
 	/* Leave the EC as it is: a floor keeps cooling; nothing here can reduce it. */
+	sysfs_remove_group(&gate.fdev->dev.kobj, &sparkfan_group);	/* waits for running reads and writes */
+	put_device(&gate.fdev->dev);
 }
 
-static const struct ffa_device_id sparkfan_ids[] = {
-	{ .uuid = UUID_INIT(0x884a63a0, 0x3285, 0x4120, 0x83, 0xaa, 0xee, 0xc0, 0x08, 0xa0, 0xa5, 0x46) },
-	{},
-};
-
-static struct ffa_driver sparkfan_driver = {
-	.name = "sparkfan",
-	.probe = sparkfan_probe,
-	.remove = sparkfan_remove,
-	.id_table = sparkfan_ids,
-};
-module_ffa_driver(sparkfan_driver);
+module_init(sparkfan_init);
+module_exit(sparkfan_exit);
 
 MODULE_DESCRIPTION("GB10/DGX Spark EC fan floor gate (sysfs)");
 MODULE_AUTHOR("thewh1teagle");

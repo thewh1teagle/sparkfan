@@ -12,6 +12,7 @@ What sparkfan can do to the machine: raise the fan RPM floor. Nothing else.
 - **Echo check.** The reply must repeat outer, inner and rpm with status 0, else `EPROTO`.
 - **Page restore.** The shared page is snapshotted before and restored after every exchange, on fault paths too; a failed restore latches.
 - **Fault latch.** FF-A transport failure, any other non-zero service status, or reply timeout latches `fault`; the device then refuses all requests until the module is reloaded, ideally after a power cycle. EC state after a fault is unknown by design.
+- **Shared partition.** Since linux-nvidia 7.0.0-1022 the kernel's `nvidia-ffa-ec` driver also sends ACPI requests to this partition. The module works next to it, treats a busy partition as `EBUSY`, and refuses to load if any other driver owns the partition.
 - **Silent load/unload.** No EC traffic on probe or remove.
 - **Reserved page check.** Refuses to map ns_shm0 if the kernel owns that page.
 
